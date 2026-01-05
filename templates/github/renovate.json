@@ -1,0 +1,86 @@
+{
+	"$schema": "https://docs.renovatebot.com/renovate-schema.json",
+	"extends": [
+		"config:base",
+		":timezone(America/Buenos_Aires)",
+		":automergeMinor",
+		":automergePatch",
+		":enableVulnerabilityAlertsWithLabel(security)"
+	],
+	"schedule": ["before 9am on monday"],
+	"labels": ["dependencies", "automated"],
+	"assignees": ["rene-kuhm"],
+	"reviewers": ["rene-kuhm"],
+	"prConcurrentLimit": 10,
+	"prHourlyLimit": 5,
+	"commitMessagePrefix": "chore:",
+	"commitMessageAction": "update",
+	"commitMessageTopic": "{{depName}}",
+	"separateMajorMinor": true,
+	"separateMultipleMajor": true,
+	"separateMinorPatch": false,
+	"rangeStrategy": "bump",
+	"bumpVersion": "patch",
+	"packageRules": [
+		{
+			"matchUpdateTypes": ["minor", "patch"],
+			"matchCurrentVersion": "!/^0/",
+			"automerge": true,
+			"automergeType": "pr",
+			"automergeStrategy": "squash"
+		},
+		{
+			"matchUpdateTypes": ["major"],
+			"automerge": false,
+			"labels": ["dependencies", "major-update", "needs-review"]
+		},
+		{
+			"matchDepTypes": ["devDependencies"],
+			"automerge": true,
+			"labels": ["dependencies", "dev-dependencies"]
+		},
+		{
+			"matchPackageNames": [
+				"next",
+				"react",
+				"react-dom",
+				"@types/react",
+				"@types/react-dom"
+			],
+			"groupName": "React and Next.js",
+			"automerge": false,
+			"labels": ["dependencies", "core-framework"]
+		},
+		{
+			"matchPackagePatterns": ["^@types/"],
+			"groupName": "TypeScript type definitions",
+			"automerge": true
+		},
+		{
+			"matchPackagePatterns": ["^eslint", "^@typescript-eslint/"],
+			"groupName": "Linting tools",
+			"automerge": true
+		},
+		{
+			"matchPackagePatterns": ["^vitest", "^@vitest/"],
+			"groupName": "Testing framework",
+			"automerge": true
+		}
+	],
+	"vulnerabilityAlerts": {
+		"enabled": true,
+		"labels": ["security", "critical"],
+		"automerge": false,
+		"assignees": ["rene-kuhm"]
+	},
+	"lockFileMaintenance": {
+		"enabled": true,
+		"automerge": true,
+		"schedule": ["before 9am on the first day of the month"]
+	},
+	"ignoreDeps": [],
+	"ignorePresets": [],
+	"postUpdateOptions": ["npmDedupe"],
+	"prCreation": "immediate",
+	"rebaseWhen": "behind-base-branch"
+}

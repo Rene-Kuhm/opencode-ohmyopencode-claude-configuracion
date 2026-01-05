@@ -1,0 +1,296 @@
+name: CI Enterprise - Full Stack Quality
+
+on:
+  push:
+    branches: [main, develop, staging]
+  pull_request:
+    branches: [main, develop, staging]
+  workflow_dispatch:
+
+# Cancelar workflows anteriores del mismo branch
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: '20.x'
+  PNPM_VERSION: '8.x'
+
+jobs:
+  # Job 1: Setup y validación inicial
+  setup:
+    name: Setup & Validation
+    runs-on: ubuntu-latest
+    outputs:
+      package-manager: ${{ steps.detect-pm.outputs.package-manager }}
+    
+    steps:
+      - name: Checkout código
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # Historia completa para análisis
+      
+      - name: Detectar package manager
+        id: detect-pm
+        run: |
+          if [ -f "pnpm-lock.yaml" ]; then
+            echo "package-manager=pnpm" >> $GITHUB_OUTPUT
+          elif [ -f "bun.lockb" ]; then
+            echo "package-manager=bun" >> $GITHUB_OUTPUT
+          elif [ -f "yarn.lock" ]; then
+            echo "package-manager=yarn" >> $GITHUB_OUTPUT
+          else
+            echo "package-manager=npm" >> $GITHUB_OUTPUT
+          fi
+      
+      - name: Validar package.json
+        run: |
+          if [ ! -f "package.json" ]; then
+            echo "❌ package.json no encontrado"
+            exit 1
+          fi
+          echo "✅ package.json encontrado"
+
+  # Job 2: Instalar dependencias y cachear
+  install:
+    name: Install Dependencies
+    runs-on: ubuntu-latest
+    needs: setup
+    
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      
+      - name: Setup pnpm
+        if: needs.setup.outputs.package-manager == 'pnpm'
+        uses: pnpm/action-setup@v2
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      
+      - name: Get cache directory
+        id: cache-dir
+        run: |
+          if [ "${{ needs.setup.outputs.package-manager }}" == "pnpm" ]; then
+            echo "dir=$(pnpm store path)" >> $GITHUB_OUTPUT
+          else
+            echo "dir=$(npm config get cache)" >> $GITHUB_OUTPUT
+          fi
+      
+      - name: Cache dependencies
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.cache-dir.outputs.dir }}
+          key: ${{ runner.os }}-${{ needs.setup.outputs.package-manager }}-${{ hashFiles('**/package-lock.json', '**/pnpm-lock.yaml', '**/bun.lockb') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ needs.setup.outputs.package-manager }}-
+      
+      - name: Install dependencies
+        run: |
+          if [ "${{ needs.setup.outputs.package-manager }}" == "pnpm" ]; then
+            pnpm install --frozen-lockfile
+          elif [ "${{ needs.setup.outputs.package-manager }}" == "bun" ]; then
+            bun install --frozen-lockfile
+          elif [ "${{ needs.setup.outputs.package-manager }}" == "yarn" ]; then
+            yarn install --frozen-lockfile
+          else
+            npm ci
+          fi
+
+  # Job 3: Linting y formateo
+  lint:
+    name: Lint & Format
+    runs-on: ubuntu-latest
+    needs: [setup, install]
+    
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      
+      - name: Restore dependencies
+        uses: actions/cache@v4
+        with:
+          path: node_modules
+          key: ${{ runner.os }}-node-modules-${{ hashFiles('**/package-lock.json') }}
+      
+      - name: Run Biome check
+        run: |
+          if command -v pnpm &> /dev/null; then
+            pnpm biome check . || echo "⚠️ Biome check failed"
+          elif command -v bun &> /dev/null; then
+            bun biome check . || echo "⚠️ Biome check failed"
+          else
+            npx @biomejs/biome check . || echo "⚠️ Biome check failed"
+          fi
+      
+      - name: Run ESLint (if exists)
+        run: |
+          if [ -f ".eslintrc.js" ] || [ -f ".eslintrc.json" ]; then
+            npm run lint || echo "⚠️ ESLint failed"
+          fi
+
+  # Job 4: Type checking
+  typecheck:
+    name: TypeScript Type Check
+    runs-on: ubuntu-latest
+    needs: [setup, install]
+    
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      
+      - name: Restore dependencies
+        uses: actions/cache@v4
+        with:
+          path: node_modules
+          key: ${{ runner.os }}-node-modules-${{ hashFiles('**/package-lock.json') }}
+      
+      - name: TypeScript check
+        run: |
+          if [ -f "tsconfig.json" ]; then
+            npx tsc --noEmit || exit 1
+          else
+            echo "⚠️ No tsconfig.json found, skipping"
+          fi
+
+  # Job 5: Tests unitarios
+  test-unit:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    needs: [setup, install]
+    
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      
+      - name: Restore dependencies
+        uses: actions/cache@v4
+        with:
+          path: node_modules
+          key: ${{ runner.os }}-node-modules-${{ hashFiles('**/package-lock.json') }}
+      
+      - name: Run tests
+        run: |
+          if grep -q "\"test\"" package.json; then
+            npm test -- --coverage || exit 1
+          else
+            echo "⚠️ No test script found, skipping"
+          fi
+      
+      - name: Upload coverage
+        if: success()
+        uses: codecov/codecov-action@v4
+        with:
+          files: ./coverage/coverage-final.json
+          flags: unittests
+          fail_ci_if_error: false
+
+  # Job 6: Build
+  build:
+    name: Build Application
+    runs-on: ubuntu-latest
+    needs: [setup, install, lint, typecheck]
+    
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      
+      - name: Restore dependencies
+        uses: actions/cache@v4
+        with:
+          path: node_modules
+          key: ${{ runner.os }}-node-modules-${{ hashFiles('**/package-lock.json') }}
+      
+      - name: Build
+        run: |
+          if grep -q "\"build\"" package.json; then
+            npm run build || exit 1
+          else
+            echo "⚠️ No build script found, skipping"
+          fi
+      
+      - name: Upload build artifacts
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build
+          path: |
+            .next/
+            dist/
+            build/
+          retention-days: 7
+
+  # Job 7: Security audit
+  security:
+    name: Security Audit
+    runs-on: ubuntu-latest
+    needs: [setup, install]
+    
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      
+      - name: Run npm audit
+        run: npm audit --audit-level=high || echo "⚠️ Vulnerabilities found"
+      
+      - name: Run Semgrep (if configured)
+        run: |
+          if command -v semgrep &> /dev/null; then
+            semgrep --config=auto . || echo "⚠️ Semgrep findings"
+          fi
+
+  # Job 8: Bundle size analysis
+  bundle-analysis:
+    name: Bundle Size Analysis
+    runs-on: ubuntu-latest
+    needs: [setup, build]
+    if: github.event_name == 'pull_request'
+    
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: build
+      
+      - name: Analyze bundle
+        run: |
+          if grep -q "@next/bundle-analyzer" package.json; then
+            ANALYZE=true npm run build || echo "⚠️ Bundle analysis failed"
+          fi
+
+  # Job final: Status check
+  ci-success:
+    name: CI Success
+    runs-on: ubuntu-latest
+    needs: [lint, typecheck, test-unit, build, security]
+    if: always()
+    
+    steps:
+      - name: Check all jobs
+        run: |
+          if [ "${{ needs.lint.result }}" != "success" ] || \
+             [ "${{ needs.typecheck.result }}" != "success" ] || \
+             [ "${{ needs.test-unit.result }}" != "success" ] || \
+             [ "${{ needs.build.result }}" != "success" ]; then
+            echo "❌ CI failed"
+            exit 1
+          fi
+          echo "✅ CI passed"

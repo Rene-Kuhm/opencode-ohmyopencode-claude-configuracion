@@ -1,0 +1,160 @@
+name: CD - Deploy with Auto-Rollback
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy'
+        required: true
+        type: choice
+        options:
+          - staging
+          - production
+
+env:
+  NODE_VERSION: '20.x'
+
+jobs:
+  deploy:
+    name: Deploy to ${{ github.event.inputs.environment || 'production' }}
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ github.event.inputs.environment || 'production' }}
+      url: ${{ steps.deploy.outputs.url }}
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      
+      - name: Install dependencies
+        run: |
+          if [ -f "pnpm-lock.yaml" ]; then
+            npm install -g pnpm
+            pnpm install --frozen-lockfile
+          elif [ -f "bun.lockb" ]; then
+            curl -fsSL https://bun.sh/install | bash
+            bun install --frozen-lockfile
+          else
+            npm ci
+          fi
+      
+      - name: Run tests
+        run: npm test || exit 1
+      
+      - name: Build application
+        run: npm run build || exit 1
+      
+      - name: Deploy to Vercel
+        id: deploy
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+        run: |
+          npm install -g vercel
+          
+          if [ "${{ github.event.inputs.environment }}" == "production" ] || [ "${{ github.ref }}" == "refs/heads/main" ]; then
+            DEPLOYMENT_URL=$(vercel --prod --token=$VERCEL_TOKEN --yes)
+          else
+            DEPLOYMENT_URL=$(vercel --token=$VERCEL_TOKEN --yes)
+          fi
+          
+          echo "url=$DEPLOYMENT_URL" >> $GITHUB_OUTPUT
+          echo "deployment_id=$(vercel inspect $DEPLOYMENT_URL --token=$VERCEL_TOKEN | grep 'id:' | awk '{print $2}')" >> $GITHUB_OUTPUT
+      
+      - name: Health check
+        id: health
+        run: |
+          URL="${{ steps.deploy.outputs.url }}"
+          MAX_ATTEMPTS=10
+          ATTEMPT=0
+          
+          while [ $ATTEMPT -lt $MAX_ATTEMPTS ]; do
+            HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "$URL")
+            
+            if [ "$HTTP_CODE" == "200" ]; then
+              echo "✅ Health check passed"
+              echo "healthy=true" >> $GITHUB_OUTPUT
+              exit 0
+            fi
+            
+            echo "⚠️ Attempt $((ATTEMPT+1))/$MAX_ATTEMPTS - Status: $HTTP_CODE"
+            ATTEMPT=$((ATTEMPT+1))
+            sleep 10
+          done
+          
+          echo "❌ Health check failed after $MAX_ATTEMPTS attempts"
+          echo "healthy=false" >> $GITHUB_OUTPUT
+          exit 1
+      
+      - name: Performance check
+        if: success()
+        run: |
+          npm install -g lighthouse
+          
+          URL="${{ steps.deploy.outputs.url }}"
+          lighthouse "$URL" \
+            --output=json \
+            --output-path=./lighthouse-report.json \
+            --chrome-flags="--headless --no-sandbox" \
+            --only-categories=performance
+          
+          SCORE=$(cat lighthouse-report.json | jq '.categories.performance.score * 100')
+          echo "Performance score: $SCORE"
+          
+          if (( $(echo "$SCORE < 70" | bc -l) )); then
+            echo "⚠️ Performance score below threshold (70)"
+          fi
+      
+      - name: Rollback on failure
+        if: failure() && steps.deploy.outputs.deployment_id
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+        run: |
+          echo "🔄 Rolling back deployment..."
+          
+          PREVIOUS_DEPLOYMENT=$(vercel ls --token=$VERCEL_TOKEN | grep 'Ready' | head -2 | tail -1 | awk '{print $1}')
+          
+          if [ -n "$PREVIOUS_DEPLOYMENT" ]; then
+            vercel promote $PREVIOUS_DEPLOYMENT --token=$VERCEL_TOKEN --yes
+            echo "✅ Rolled back to: $PREVIOUS_DEPLOYMENT"
+          else
+            echo "❌ No previous deployment found for rollback"
+          fi
+      
+      - name: Notify deployment status
+        if: always()
+        uses: 8398a7/action-slack@v3
+        with:
+          status: ${{ job.status }}
+          text: |
+            Deployment to ${{ github.event.inputs.environment || 'production' }}
+            Status: ${{ job.status }}
+            URL: ${{ steps.deploy.outputs.url }}
+            Health: ${{ steps.health.outputs.healthy }}
+          webhook_url: ${{ secrets.SLACK_WEBHOOK }}
+
+  smoke-tests:
+    name: Smoke Tests
+    runs-on: ubuntu-latest
+    needs: deploy
+    
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Run smoke tests
+        run: |
+          if grep -q "\"test:smoke\"" package.json; then
+            DEPLOYMENT_URL="${{ needs.deploy.outputs.url }}" npm run test:smoke
+          else
+            echo "No smoke tests configured"
+          fi

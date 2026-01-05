@@ -1,0 +1,89 @@
+name: Lighthouse CI
+
+on:
+  pull_request:
+    branches: [main, develop]
+  push:
+    branches: [main]
+
+jobs:
+  lighthouse:
+    name: Lighthouse Performance Audit
+    runs-on: ubuntu-latest
+    
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20.x'
+      
+      - name: Install dependencies
+        run: |
+          if [ -f "pnpm-lock.yaml" ]; then
+            npm install -g pnpm
+            pnpm install --frozen-lockfile
+          elif [ -f "bun.lockb" ]; then
+            curl -fsSL https://bun.sh/install | bash
+            bun install --frozen-lockfile
+          else
+            npm ci
+          fi
+      
+      - name: Build application
+        run: npm run build
+      
+      - name: Run Lighthouse CI
+        uses: treosh/lighthouse-ci-action@v10
+        with:
+          urls: |
+            http://localhost:3000
+            http://localhost:3000/about
+            http://localhost:3000/blog
+          uploadArtifacts: true
+          temporaryPublicStorage: true
+          configPath: './lighthouserc.js'
+      
+      - name: Format lighthouse score
+        id: format_lighthouse_score
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const results = JSON.parse(fs.readFileSync('./lhci_reports/manifest.json', 'utf8'));
+            
+            let comment = '## ⚡ Lighthouse Scores\n\n';
+            
+            results.forEach(result => {
+              const { summary, jsonPath } = result;
+              const data = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
+              
+              comment += `### ${data.finalUrl}\n\n`;
+              comment += '| Category | Score |\n';
+              comment += '|----------|-------|\n';
+              
+              Object.entries(summary).forEach(([category, score]) => {
+                const percentage = Math.round(score * 100);
+                const emoji = percentage >= 90 ? '🟢' : percentage >= 50 ? '🟡' : '🔴';
+                comment += `| ${emoji} ${category} | ${percentage} |\n`;
+              });
+              
+              comment += '\n';
+            });
+            
+            return comment;
+      
+      - name: Comment PR with Lighthouse scores
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const comment = `${{ steps.format_lighthouse_score.outputs.result }}`;
+            
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: comment
+            });
